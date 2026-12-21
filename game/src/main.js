@@ -3,7 +3,7 @@
 import {
   HOTSPOTS, ITEMS, hint, interact, newGame, pressKeypad, tryDial, turnDial,
 } from './puzzles.js';
-import { H, W, drawRoom } from './room.js';
+import { H, W, drawRoom, lightningAt } from './room.js';
 import { applyShot } from './shots.js';
 import { play, toggleMute } from './audio.js';
 
@@ -24,10 +24,12 @@ const ui = {
   dialButtons: [],
   keyButtons: [],
   dialFocus: 0,
+  lastThunder: -1,
   buttons: [
-    { id: 'hint', label: 'HINT (H)', x: 902, y: 10, w: 104, h: 34 },
-    { id: 'help', label: 'HELP', x: 1016, y: 10, w: 84, h: 34 },
-    { id: 'sound', label: 'SOUND (M)', x: 1110, y: 10, w: 118, h: 34 },
+    { id: 'lamp', label: 'LAMP (L)', x: 848, y: 10, w: 90, h: 34 },
+    { id: 'hint', label: 'HINT (H)', x: 946, y: 10, w: 90, h: 34 },
+    { id: 'help', label: 'HELP', x: 1044, y: 10, w: 70, h: 34 },
+    { id: 'sound', label: 'SOUND (M)', x: 1122, y: 10, w: 106, h: 34 },
   ],
 };
 
@@ -68,7 +70,8 @@ function restart() {
 }
 
 function clickTopButton(id) {
-  if (id === 'hint') act(hint(state, performance.now()));
+  if (id === 'lamp') act(interact(state, 'lamp', performance.now()));
+  else if (id === 'hint') act(hint(state, performance.now()));
   else if (id === 'help') { state.overlay = state.overlay === 'help' ? null : 'help'; act('click'); }
   else if (id === 'sound') {
     const muted = toggleMute();
@@ -119,7 +122,7 @@ canvas.addEventListener('click', (event) => {
     } else {
       state.selected = state.selected === slot.item ? null : slot.item;
       state.message = state.selected
-        ? `${ITEMS[slot.item].name} selected. ${ITEMS[slot.item].blurb}`
+        ? `${ITEMS[slot.item].name} selected — click target to use, click again/Esc to put away.`
         : `${ITEMS[slot.item].name} put away.`;
     }
     act('click');
@@ -152,16 +155,24 @@ window.addEventListener('keydown', (event) => {
     const item = state.inventory[Number(key) - 1];
     if (item) {
       state.selected = state.selected === item ? null : item;
-      state.message = state.selected ? `${ITEMS[item].name} selected.` : `${ITEMS[item].name} put away.`;
+      state.message = state.selected
+        ? `${ITEMS[item].name} selected — click target to use, click again/Esc to put away.`
+        : `${ITEMS[item].name} put away.`;
       act('click');
     }
   } else if (key === 'h' || key === 'H') act(hint(state, now));
   else if (key === 'r' || key === 'R') restart();
   else if (key === 'm' || key === 'M') clickTopButton('sound');
+  else if (key === 'l' || key === 'L') clickTopButton('lamp');
 });
 
 function frame() {
   ui.now = performance.now();
+  const strike = lightningAt(ui.now - state.startedAt);
+  if (strike.level > 0.55 && strike.id !== ui.lastThunder) {
+    ui.lastThunder = strike.id;
+    play('thunder');
+  }
   if (state.shake > 0) state.shake = Math.max(0, state.shake - 0.04);
   const v = view();
   ctx.setTransform(1, 0, 0, 1, 0, 0);

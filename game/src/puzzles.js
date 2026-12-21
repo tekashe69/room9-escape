@@ -21,6 +21,7 @@ export const HOTSPOTS = [
   { id: 'door', label: 'Locked door — three locks', x: 1082, y: 96, w: 168, h: 514 },
   { id: 'safe', label: 'Wall safe with a dial', x: 902, y: 438, w: 158, h: 164 },
   { id: 'fusebox', label: 'Fuse box', x: 826, y: 148, w: 78, h: 124 },
+  { id: 'lamp', label: 'Desk lamp — click to switch (L)', x: 108, y: 322, w: 96, h: 118 },
   { id: 'drawer', label: 'Desk drawer, padlocked', x: 262, y: 478, w: 164, h: 72 },
   { id: 'desk', label: 'Clockmaker\'s desk', x: 88, y: 428, w: 348, h: 176 },
   { id: 'rug', label: 'Worn rug', x: 452, y: 554, w: 300, h: 58 },
@@ -29,7 +30,6 @@ export const HOTSPOTS = [
   { id: 'books', label: 'Bookshelf', x: 648, y: 104, w: 156, h: 368 },
   { id: 'window', label: 'Rainy window', x: 34, y: 88, w: 172, h: 248 },
   { id: 'plant', label: 'Dusty plant', x: 812, y: 452, w: 96, h: 150 },
-  { id: 'lamp', label: 'Desk lamp', x: 108, y: 330, w: 92, h: 110 },
 ];
 
 export function newGame(now = 0) {
@@ -44,6 +44,7 @@ export function newGame(now = 0) {
     keypadDone: false,
     ironUnlocked: false,
     escaped: false,
+    lampOn: true,
     overlay: null, // 'dial' | 'keypad' | 'note' | 'painting' | 'help' | 'win'
     dial: [0, 0, 0],
     keypadEntry: '',
@@ -122,6 +123,12 @@ function useSelectedOn(state, id, now) {
 export function interact(state, id, now = 0) {
   if (state.escaped) return 'click';
   state.moves += 1;
+  if (id === 'lamp') {
+    state.lampOn = !state.lampOn;
+    return say(state, state.lampOn
+      ? 'Click. The lamp flares back to life — the clock reads 7:42 again.'
+      : 'Click. The lamp dies. Only moonlight, rain, and whatever stands outside.', 'switch');
+  }
   const used = useSelectedOn(state, id, now);
   if (used) return used;
   switch (id) {
@@ -176,8 +183,6 @@ export function interact(state, id, now = 0) {
       return say(state, 'Rain, a streetlamp, nobody coming. The window is painted shut — the door is the way.');
     case 'plant':
       return say(state, 'A plant surviving on spite. The soil is dry; nothing is buried in it.');
-    case 'lamp':
-      return say(state, 'The lamp still works. Its light makes the clock\'s hands easy to read: 7:42.');
     default:
       return say(state, 'Nothing there.');
   }

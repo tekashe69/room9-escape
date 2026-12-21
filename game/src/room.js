@@ -54,6 +54,67 @@ function shadow(ctx, cx, cy, rx, ry, alpha = 0.38) {
   ctx.fill();
   ctx.restore();
 }
+// Beveled panel: dark body, lit top/left edges, shaded bottom/right —
+// the cheap trick that makes flat canvas shapes read as carved wood/metal.
+function bevel(ctx, x, y, w, h, fill, r = 4, light = 'rgba(255,226,170,0.28)') {
+  box(ctx, x, y, w, h, fill, r);
+  ctx.save();
+  rr(ctx, x, y, w, h, r);
+  ctx.clip();
+  ctx.fillStyle = light;
+  ctx.fillRect(x, y, w, 2.2);
+  ctx.fillRect(x, y, 2.2, h);
+  ctx.fillStyle = 'rgba(0,0,0,0.38)';
+  ctx.fillRect(x, y + h - 2.6, w, 2.6);
+  ctx.fillRect(x + w - 2.6, y, 2.6, h);
+  // Diagonal sheen sweeping from the lamp side.
+  const sheen = ctx.createLinearGradient(x, y, x + w, y + h);
+  sheen.addColorStop(0, 'rgba(255,220,170,0.10)');
+  sheen.addColorStop(0.45, 'rgba(255,220,170,0)');
+  sheen.addColorStop(1, 'rgba(0,0,0,0.16)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(x, y, w, h);
+  ctx.restore();
+}
+// Soft radial pool of light (lamp halo, keypad glow, moon spill).
+function glowPool(ctx, cx, cy, radius, color, alpha) {
+  const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, radius);
+  g.addColorStop(0, color.replace('A', String(alpha)));
+  g.addColorStop(0.55, color.replace('A', String(alpha * 0.38)));
+  g.addColorStop(1, color.replace('A', '0'));
+  ctx.fillStyle = g;
+  ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
+}
+// Ambient occlusion: darkness pooling in corners and along the skirting.
+function ambientOcclusion(ctx) {
+  const corners = [[0, 54], [W, 54], [0, 648], [W, 648]];
+  for (const [cx, cy] of corners) {
+    const g = ctx.createRadialGradient(cx, cy, 10, cx, cy, 380);
+    g.addColorStop(0, 'rgba(0,0,0,0.42)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 54, W, 594);
+  }
+  const skirt = ctx.createLinearGradient(0, 520, 0, 648);
+  skirt.addColorStop(0, 'rgba(0,0,0,0)');
+  skirt.addColorStop(1, 'rgba(0,0,0,0.34)');
+  ctx.fillStyle = skirt;
+  ctx.fillRect(0, 520, W, 128);
+}
+// Dust motes drifting in the lamp cone — deterministic, slow, alive.
+function dustMotes(ctx, t) {
+  const r = rand(1234);
+  for (let i = 0; i < 42; i++) {
+    const seedX = r(); const seedY = r(); const seedS = r();
+    const x = 96 + seedX * 300 + Math.sin(t / 2400 + i * 1.7) * 9;
+    const y = 352 + ((seedY * 110 + t / (90 + seedS * 70)) % 110);
+    const a = 0.10 + seedS * 0.30;
+    ctx.beginPath();
+    ctx.arc(x, y, 0.9 + seedS * 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,226,170,${a})`;
+    ctx.fill();
+  }
+}
 // Deterministic wood grain: wavy horizontal streaks clipped to a rect.
 function woodGrain(ctx, x, y, w, h, seed, alpha = 0.16) {
   ctx.save();
@@ -80,11 +141,62 @@ function rand(seed) {
   return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; };
 }
 
-function drawWalls(ctx, t) {
-  grad(ctx, 0, 54, W, 512, [[0, '#1d2b33'], [0.7, '#16222a'], [1, '#101a20']]);
+// Lightning on a fixed storm schedule: first strike ~6s in, then every
+// 7–14s, each a double flash. Deterministic from elapsed time, so the
+// room, the silhouette and the thunder all agree frame to frame.
+export function lightningAt(elapsed) {
+  const r = rand(20261222);
+  let strike = 6000;
+  let id = 0;
+  while (elapsed > strike + 1100) { strike += 7000 + r() * 7000; id += 1; }
+  const dt = elapsed - strike;
+  if (dt < 0) return { level: 0, id };
+  const pulse = (at, width, peak) => peak * Math.exp(-((dt - at) ** 2) / (2 * width * width));
+  const level = Math.min(1, pulse(60, 55, 1) + pulse(230, 90, 0.75) + pulse(520, 160, 0.35));
+  return { level, id };
+}
+
+// Storm wind through the cracked sash: a slow breathing base, sharper
+// gusts every ~9s, and a hard shove synced to each lightning flash so
+// curtains, rain and shadows all surge together.
+export function windAt(t, flash = 0) {
+  const base = 0.45 + 0.28 * Math.sin(t / 2100) + 0.17 * Math.sin(t / 733 + 1.4);
+  const gustCycle = (t % 9200) / 9200;
+  const gust = Math.max(0, Math.sin(gustCycle * Math.PI * 2 - Math.PI / 2)) ** 5;
+  return Math.min(1.6, Math.max(0.08, base + gust * 0.75 + flash * 0.85));
+}
+
+// Lamp flicker: mostly steady, a brief brown-out dip every ~11s.
+export function lampFlicker(t) {
+  const dipCycle = (t % 11000) / 11000;
+  const dip = Math.max(0, Math.sin(dipCycle * Math.PI * 2 - Math.PI / 2)) ** 24;
+  return 0.94 + 0.06 * Math.sin(t / 310) * Math.sin(t / 97) - dip * 0.34;
+}
+
+function drawWalls(ctx, t, lampOn, flash) {
+  // Teal wall, warmer toward the lamp (left), colder toward the door.
+  grad(ctx, 0, 54, W, 512, [[0, '#2a4448'], [0.45, '#1f363d'], [0.78, '#182b33'], [1, '#121f27']]);
+  const warmth = ctx.createLinearGradient(0, 0, W, 0);
+  warmth.addColorStop(0, lampOn ? 'rgba(255,190,110,0.13)' : 'rgba(90,130,170,0.06)');
+  warmth.addColorStop(0.42, 'rgba(255,190,110,0)');
+  warmth.addColorStop(1, 'rgba(70,130,160,0.10)');
+  ctx.fillStyle = warmth;
+  ctx.fillRect(0, 54, W, 512);
+  // Faint vertical silk stripes under the damask.
+  for (let x = 0; x < W; x += 28) {
+    ctx.fillStyle = (x / 28) % 2 ? 'rgba(255,255,255,0.022)' : 'rgba(0,0,0,0.05)';
+    ctx.fillRect(x, 54, 14, 416);
+  }
+  // Crown molding: stacked shadow lines under the ceiling.
+  ctx.fillStyle = '#0d151b';
+  ctx.fillRect(0, 54, W, 10);
+  ctx.fillStyle = 'rgba(201,163,92,0.34)';
+  ctx.fillRect(0, 64, W, 2.4);
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(0, 67, W, 5);
   // Faded diamond wallpaper.
   ctx.save();
-  ctx.strokeStyle = 'rgba(201,163,92,0.07)';
+  ctx.strokeStyle = 'rgba(201,163,92,0.11)';
   ctx.lineWidth = 1;
   for (let x = -40; x < W; x += 56) {
     for (let y = 70; y < 560; y += 56) {
@@ -98,11 +210,26 @@ function drawWalls(ctx, t) {
       // Damask dot at each diamond's heart.
       ctx.beginPath();
       ctx.arc(x + 28, y + 28, 2.4, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(201,163,92,0.10)';
+      ctx.fillStyle = 'rgba(201,163,92,0.14)';
       ctx.fill();
+      // Tiny leaf sprig above each dot, like faded block-printed paper.
+      ctx.strokeStyle = 'rgba(160,200,180,0.10)';
+      ctx.beginPath();
+      ctx.moveTo(x + 28, y + 20);
+      ctx.quadraticCurveTo(x + 20, y + 12, x + 22, y + 5);
+      ctx.moveTo(x + 28, y + 20);
+      ctx.quadraticCurveTo(x + 36, y + 12, x + 34, y + 5);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(201,163,92,0.11)';
     }
   }
   ctx.restore();
+  // Age stains and hairline cracks, barely there.
+  const stain = rand(88);
+  for (let i = 0; i < 7; i++) {
+    const sx = stain() * W; const sy = 90 + stain() * 340;
+    glowPool(ctx, sx, sy, 46 + stain() * 70, 'rgba(20,26,18,A)', 0.16);
+  }
   // Picture rail and a soft falloff toward the room's edges.
   ctx.fillStyle = 'rgba(201,163,92,0.20)';
   ctx.fillRect(0, 66, W, 3);
@@ -113,41 +240,87 @@ function drawWalls(ctx, t) {
   edge.addColorStop(1, 'rgba(0,0,0,0.30)');
   ctx.fillStyle = edge;
   ctx.fillRect(0, 54, W, 512);
-  // Wainscot and skirting.
-  grad(ctx, 0, 470, W, 96, [[0, '#24313a'], [1, '#141e24']]);
-  ctx.fillStyle = '#2e3f49';
-  ctx.fillRect(0, 466, W, 6);
+  // Wainscot: chair rail with a lit top edge, recessed beveled panels.
+  grad(ctx, 0, 470, W, 96, [[0, '#2c3e42'], [0.5, '#22333a'], [1, '#141f26']]);
+  ctx.fillStyle = '#3d545c';
+  ctx.fillRect(0, 464, W, 7);
+  ctx.fillStyle = lampOn ? 'rgba(255,226,170,0.30)' : 'rgba(160,200,235,0.18)';
+  ctx.fillRect(0, 464, W, 1.8);
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 471, W, 4);
   for (let x = 24; x < W; x += 128) {
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-    ctx.strokeRect(x, 486, 96, 62);
+    bevel(ctx, x, 486, 96, 62, '#1d2c33', 3, 'rgba(190,220,215,0.16)');
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.strokeRect(x + 8, 493, 80, 48);
+    ctx.strokeStyle = 'rgba(190,220,215,0.10)';
+    ctx.strokeRect(x + 10, 495, 76, 44);
   }
-  // Floorboards in shallow perspective.
-  grad(ctx, 0, 566, W, 82, [[0, '#3a2a1e'], [1, '#241a12']]);
-  ctx.strokeStyle = 'rgba(0,0,0,0.45)';
-  for (let i = 0; i <= 10; i++) line(ctx, i * 140 - 60, 648, i * 128, 566, 'rgba(0,0,0,0.4)', 2);
-  line(ctx, 0, 592, W, 592, 'rgba(0,0,0,0.35)', 2);
-  line(ctx, 0, 622, W, 622, 'rgba(0,0,0,0.35)', 2);
-  // Lamp glow, breathing slightly.
-  const flicker = 0.92 + 0.08 * Math.sin(t / 310) * Math.sin(t / 97);
-  const glow = ctx.createRadialGradient(150, 380, 10, 150, 380, 430);
-  glow.addColorStop(0, `rgba(255,196,110,${0.34 * flicker})`);
-  glow.addColorStop(1, 'rgba(255,196,110,0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 54, 760, 594);
-  // Cold spill from the window.
-  const cold = ctx.createRadialGradient(120, 210, 10, 120, 210, 340);
-  cold.addColorStop(0, 'rgba(140,180,220,0.20)');
-  cold.addColorStop(1, 'rgba(140,180,220,0)');
-  ctx.fillStyle = cold;
-  ctx.fillRect(0, 54, 560, 500);
+  // Skirting board.
+  ctx.fillStyle = '#10181e';
+  ctx.fillRect(0, 556, W, 11);
+  ctx.fillStyle = 'rgba(255,226,170,0.14)';
+  ctx.fillRect(0, 556, W, 1.6);
+  // Floorboards in shallow perspective, grained, lamp sheen on the varnish.
+  grad(ctx, 0, 566, W, 82, [[0, '#4a3423'], [0.55, '#38271a'], [1, '#221710']]);
+  woodGrain(ctx, 0, 566, W, 82, 41, 0.20);
+  for (let i = 0; i <= 10; i++) {
+    line(ctx, i * 140 - 60, 648, i * 128, 566, 'rgba(0,0,0,0.55)', 2.4);
+    line(ctx, i * 140 - 57, 648, i * 128 + 3, 566, 'rgba(255,214,160,0.10)', 1.2);
+  }
+  line(ctx, 0, 592, W, 592, 'rgba(0,0,0,0.42)', 2.2);
+  line(ctx, 0, 622, W, 622, 'rgba(0,0,0,0.42)', 2.2);
+  line(ctx, 0, 594, W, 594, 'rgba(255,214,160,0.08)', 1.2);
+  // Plank end joints, staggered.
+  const joint = rand(64);
+  for (let i = 0; i < 9; i++) {
+    const jx = joint() * W; const jy = [578, 606, 636][i % 3];
+    line(ctx, jx, jy - 12, jx + 4, jy + 14, 'rgba(0,0,0,0.5)', 2.2);
+  }
+  // Warm reflection streak under the lamp, cold one under the window.
+  if (lampOn) glowPool(ctx, 210, 612, 240, 'rgba(255,190,110,A)', 0.16);
+  glowPool(ctx, 120, 600, 170, 'rgba(140,180,220,A)', (lampOn ? 0.10 : 0.20) + flash * 0.30);
+  if (lampOn) {
+    // Lamp glow, breathing slightly: hot core, wide halo, floor pool.
+    const flicker = lampFlicker(t);
+    glowPool(ctx, 168, 374, 150, 'rgba(255,214,140,A)', 0.42 * flicker);
+    glowPool(ctx, 190, 392, 470, 'rgba(255,190,105,A)', 0.30 * flicker);
+    glowPool(ctx, 260, 600, 330, 'rgba(255,180,95,A)', 0.14 * flicker);
+  }
+  // Cold moon shaft slanting in from the window panes.
+  ctx.save();
+  const shaft = ctx.createLinearGradient(60, 120, 430, 560);
+  shaft.addColorStop(0, `rgba(165,200,235,${(lampOn ? 0.14 : 0.26) + flash * 0.24})`);
+  shaft.addColorStop(1, 'rgba(165,200,235,0)');
+  ctx.fillStyle = shaft;
+  ctx.beginPath();
+  ctx.moveTo(52, 110); ctx.lineTo(190, 110); ctx.lineTo(470, 580); ctx.lineTo(190, 580);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  glowPool(ctx, 120, 210, 360, 'rgba(140,180,220,A)', (lampOn ? 0.18 : 0.30) + flash * 0.42);
 }
 
-function drawWindow(ctx, t) {
+function drawWindow(ctx, t, flash) {
   box(ctx, 34, 88, 172, 248, '#0d1622', 6);
   ctx.save();
   rr(ctx, 44, 98, 152, 228, 4);
   ctx.clip();
   grad(ctx, 44, 98, 152, 228, [[0, '#12233a'], [1, '#0a1420']]);
+  if (flash > 0.02) {
+    // Lightning whites out the sky behind the rooftops.
+    ctx.fillStyle = `rgba(196,222,248,${flash * 0.62})`;
+    ctx.fillRect(44, 98, 152, 228);
+    // The bolt itself, a jagged tear in the left pane.
+    ctx.strokeStyle = `rgba(240,248,255,${flash * 0.9})`;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(84, 100); ctx.lineTo(72, 138); ctx.lineTo(86, 142); ctx.lineTo(64, 196);
+    ctx.lineTo(78, 198); ctx.lineTo(58, 244);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(170,205,245,${flash * 0.45})`;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+  }
   // Moon halo behind the crescent.
   const halo = ctx.createRadialGradient(158, 140, 8, 158, 140, 62);
   halo.addColorStop(0, 'rgba(210,228,245,0.35)');
@@ -172,14 +345,65 @@ function drawWindow(ctx, t) {
   lampGlow.addColorStop(1, 'rgba(255,214,140,0)');
   ctx.fillStyle = lampGlow;
   ctx.fillRect(28, 204, 96, 96);
-  // Rain streaks.
+  if (flash > 0.06) {
+    // Someone standing outside the glass, visible only in the flash:
+    // head, shoulders, a coat that ends below the sill. Drawn twice,
+    // offset, so the edges blur like a shadow on wet glass.
+    const a = Math.min(0.92, flash * 1.25);
+    for (const [ox, alpha] of [[-3, a * 0.35], [0, a]]) {
+      ctx.fillStyle = `rgba(4,8,14,${alpha})`;
+      ctx.beginPath();
+      ctx.arc(150 + ox, 188, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(150 + ox - 30, 326);
+      ctx.quadraticCurveTo(150 + ox - 30, 238, 150 + ox - 15, 214);
+      ctx.quadraticCurveTo(150 + ox, 202, 150 + ox + 15, 214);
+      ctx.quadraticCurveTo(150 + ox + 30, 238, 150 + ox + 30, 326);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+  // A cat crosses the rooftops outside, rarely: 4s every ~47s, tail up,
+  // picking its way along the ridge. Easy to miss; that's the point.
+  const catCycle = t % 47000;
+  if (catCycle > 9000 && catCycle < 13500) {
+    const p = (catCycle - 9000) / 4500;
+    const cxp = 30 + p * 180;
+    const cyp = 252 - Math.sin(p * Math.PI) * 14 + Math.abs(Math.sin(t / 140)) * -2;
+    ctx.fillStyle = 'rgba(5,9,15,0.92)';
+    ctx.beginPath(); ctx.ellipse(cxp, cyp, 15, 7, -0.08, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cxp + 15, cyp - 6, 6, 0, Math.PI * 2); ctx.fill();
+    for (const ear of [-4, 3]) {
+      ctx.beginPath();
+      ctx.moveTo(cxp + 15 + ear, cyp - 10); ctx.lineTo(cxp + 17 + ear, cyp - 17);
+      ctx.lineTo(cxp + 20 + ear, cyp - 10); ctx.closePath(); ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(5,9,15,0.92)';
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.moveTo(cxp - 14, cyp - 2);
+    ctx.quadraticCurveTo(cxp - 26, cyp - 14, cxp - 22 + Math.sin(t / 300) * 4, cyp - 26);
+    ctx.stroke();
+    ctx.lineWidth = 2.6;
+    for (const [lx, ph] of [[-9, 0], [-3, 2.4], [7, 3.6], [12, 1.2]]) {
+      const step = Math.sin(t / 150 + ph) * 4;
+      line(ctx, cxp + lx, cyp + 5, cxp + lx + step, cyp + 15, 'rgba(5,9,15,0.92)', 2.6);
+    }
+    // Two pinprick eyes catching the streetlamp.
+    ctx.fillStyle = 'rgba(255,214,140,0.85)';
+    ctx.beginPath(); ctx.arc(cxp + 17, cyp - 7, 1.1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(cxp + 20, cyp - 7, 1.1, 0, Math.PI * 2); ctx.fill();
+  }
+  // Rain streaks outside, slanting harder when the wind gusts.
+  const wind = windAt(t, flash);
   const r = rand(41);
   ctx.strokeStyle = 'rgba(180,205,230,0.5)';
   ctx.lineWidth = 1.4;
   for (let i = 0; i < 46; i++) {
     const x = 48 + r() * 144;
     const y = 98 + ((r() * 228 + t / 6) % 228);
-    line(ctx, x, y, x - 3, y + 13, 'rgba(180,205,230,0.45)', 1.3);
+    line(ctx, x, y, x - 3 - wind * 7, y + 13, 'rgba(180,205,230,0.45)', 1.3);
   }
   // Wet-glass sheen, two diagonal reflections.
   ctx.fillStyle = 'rgba(200,222,240,0.07)';
@@ -189,6 +413,29 @@ function drawWindow(ctx, t) {
   ctx.beginPath();
   ctx.moveTo(118, 326); ctx.lineTo(196, 104); ctx.lineTo(196, 150); ctx.lineTo(140, 326);
   ctx.closePath(); ctx.fill();
+  // Droplets crawling down the inside of the glass, each dragging a
+  // thinning trail and wobbling as it gathers weight.
+  const drops = rand(777);
+  for (let i = 0; i < 26; i++) {
+    const dx = 52 + drops() * 136;
+    const speed = 0.008 + drops() * 0.02;
+    const dy = 104 + ((drops() * 220 + t * speed) % 220);
+    const wob = Math.sin(t / 420 + i * 2.3) * 1.6;
+    const trail = 14 + drops() * 30;
+    const tg = ctx.createLinearGradient(0, dy - trail, 0, dy);
+    tg.addColorStop(0, 'rgba(190,215,240,0)');
+    tg.addColorStop(1, 'rgba(190,215,240,0.35)');
+    ctx.fillStyle = tg;
+    ctx.fillRect(dx + wob - 1, dy - trail, 2, trail);
+    ctx.beginPath();
+    ctx.ellipse(dx + wob, dy, 2.2, 3.1, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(205,228,248,0.75)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(dx + wob - 0.7, dy - 1, 0.8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fill();
+  }
   ctx.restore();
   shadow(ctx, 120, 348, 104, 12, 0.35);
   ctx.strokeStyle = '#05080d';
@@ -199,11 +446,152 @@ function drawWindow(ctx, t) {
   ctx.strokeRect(40, 94, 160, 236);
   line(ctx, 120, 98, 120, 326, '#05080d', 6);
   line(ctx, 44, 212, 196, 212, '#05080d', 6);
-  box(ctx, 26, 332, 188, 12, '#1c262e', 3);
+  // Mullion highlights where moonlight catches the wood.
+  line(ctx, 117, 98, 117, 326, 'rgba(190,220,245,0.28)', 1.6);
+  line(ctx, 44, 209, 196, 209, 'rgba(190,220,245,0.22)', 1.6);
+  // The lower-right sash hangs open a crack on a broken latch: its frame
+  // sits skewed toward the room, cold air and rain slant in through the
+  // gap, and the sill below is wet. The gap breathes with the wind.
+  const gap = 5 + wind * 5;
+  ctx.fillStyle = 'rgba(3,6,11,0.92)';
+  ctx.beginPath();
+  ctx.moveTo(196, 212); ctx.lineTo(196 + gap, 220); ctx.lineTo(196 + gap, 334);
+  ctx.lineTo(196, 326); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#0a1119';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(124, 216); ctx.lineTo(196 + gap, 224); ctx.lineTo(196 + gap, 334);
+  ctx.lineTo(124, 326); ctx.closePath(); ctx.stroke();
+  ctx.strokeStyle = 'rgba(190,220,245,0.35)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(196 + gap, 224); ctx.lineTo(196 + gap, 334); ctx.stroke();
+  // Rain slanting in through the crack, faster in a gust.
+  const inRain = rand(31337);
+  for (let i = 0; i < 16; i++) {
+    const rx = 150 + inRain() * 52;
+    const ry = 216 + ((inRain() * 120 + t / (5 - wind)) % 120);
+    line(ctx, rx, ry, rx - 6 - wind * 9, ry + 15,
+      `rgba(190,218,245,${0.22 + wind * 0.2})`, 1.3);
+  }
+  // Cold air ribbons curling in, visible against the warm room.
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    const ay = 238 + i * 34 + Math.sin(t / 640 + i * 2.1) * 6;
+    ctx.moveTo(200 + gap, ay);
+    ctx.bezierCurveTo(238, ay - 12 - wind * 8, 262, ay + 14, 300 + wind * 26, ay - 4);
+    ctx.strokeStyle = `rgba(190,220,245,${0.05 + wind * 0.07})`;
+    ctx.lineWidth = 5 - i;
+    ctx.stroke();
+  }
+  // Heavy curtains, tied back, blown inward by the storm: folds billow,
+  // hems lift and ripple, the right curtain (by the open sash) flies
+  // hardest, and gusts synced to lightning shove both at once.
+  for (const side of [0, 1]) {
+    const cx0 = side ? 196 : 44;
+    const dir = side ? -1 : 1;
+    const blow = (side ? 1.35 : 0.8) * wind;
+    for (let i = 0; i < 5; i++) {
+      const fx = cx0 + dir * i * 9;
+      const sway = Math.sin(t / 980 + side * 1.9 + i * 0.55) * (2.2 + i * 1.1) * (0.5 + blow)
+        + dir * blow * (2.5 + i * 1.4);
+      const hem = Math.sin(t / 760 + side * 2.4 + i * 0.7) * (4 + i * 1.8) * (0.5 + blow)
+        + dir * blow * (5 + i * 2.2);
+      const lift = Math.max(0, Math.sin(t / 860 + side * 1.6 + i * 0.8)) * (5 + i * 2.2) * blow;
+      const fg = ctx.createLinearGradient(fx, 0, fx + dir * 18, 0);
+      fg.addColorStop(0, '#3d1f24');
+      fg.addColorStop(0.5, '#6b363e');
+      fg.addColorStop(1, '#2a151a');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(fx, 92);
+      ctx.quadraticCurveTo(fx + dir * 22 + sway, 205, fx + dir * 5 + hem, 332 - lift);
+      ctx.quadraticCurveTo(fx + dir * 12 + hem, 340 - lift * 1.25, fx + dir * 19 + hem, 330 - lift * 0.8);
+      ctx.quadraticCurveTo(fx + dir * 30 + sway, 205, fx + dir * 17, 92);
+      ctx.closePath();
+      ctx.fill();
+      // Rim light on the fold edge facing the window.
+      ctx.strokeStyle = `rgba(190,220,245,${0.10 + flash * 0.25})`;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(fx + dir * 17, 96);
+      ctx.quadraticCurveTo(fx + dir * 30 + sway, 205, fx + dir * 19 + hem, 328 - lift * 0.8);
+      ctx.stroke();
+    }
+    // Brass tieback band gathering the folds, swinging with them.
+    ctx.save();
+    ctx.translate(cx0 + dir * 14 + Math.sin(t / 920 + side * 2.1) * 3.4 * (0.5 + blow)
+      + dir * blow * 5, 252 - blow * 3);
+    ctx.rotate(dir * (0.35 + blow * 0.12));
+    bevel(ctx, -13, -4, 26, 8, '#a8843f', 4, 'rgba(255,240,200,0.55)');
+    ctx.restore();
+  }
+  // Curtain rod with finials.
+  line(ctx, 24, 86, 216, 86, '#241a12', 6);
+  line(ctx, 24, 84, 216, 84, 'rgba(255,226,170,0.35)', 1.6);
+  for (const fx of [22, 218]) {
+    ctx.beginPath();
+    ctx.arc(fx, 86, 7, 0, Math.PI * 2);
+    ctx.fillStyle = BRASS;
+    ctx.fill();
+  }
+  bevel(ctx, 26, 332, 188, 12, '#26333c', 3);
+  // Wet sill: a cold sheen, beads of rain, one drip gathering and falling.
+  const wet = ctx.createLinearGradient(26, 0, 214, 0);
+  wet.addColorStop(0, 'rgba(170,205,240,0.10)');
+  wet.addColorStop(0.75, 'rgba(170,205,240,0.34)');
+  wet.addColorStop(1, 'rgba(170,205,240,0.12)');
+  ctx.fillStyle = wet;
+  ctx.fillRect(28, 333, 184, 3);
+  const beads = rand(4242);
+  for (let i = 0; i < 18; i++) {
+    ctx.beginPath();
+    ctx.arc(36 + beads() * 168, 335 + beads() * 6, 1 + beads() * 1.8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(205,228,248,0.65)';
+    ctx.fill();
+  }
+  const dripCycle = (t % 2800) / 2800;
+  if (dripCycle < 0.55) {
+    ctx.beginPath();
+    ctx.ellipse(188, 346 + dripCycle * 5, 2, 2 + dripCycle * 3.4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(205,228,248,0.8)';
+    ctx.fill();
+  } else {
+    const fall = (dripCycle - 0.55) / 0.45;
+    ctx.beginPath();
+    ctx.ellipse(188, 350 + fall * fall * 210, 1.7, 3.4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(205,228,248,${0.8 - fall * 0.5})`;
+    ctx.fill();
+  }
+  shadow(ctx, 120, 352, 110, 10, 0.3);
 }
 
-function drawClock(ctx) {
+// The curtains' shadow thrown on wall and floorboards, breathing with
+// the same wind that moves the cloth — stronger in a lightning flash.
+function drawCurtainShadow(ctx, t, flash, lampOn) {
+  const wind = windAt(t, flash);
+  const sway = Math.sin(t / 860 + 1.6) * 14 * (0.5 + wind) + wind * 22;
+  const alpha = (lampOn ? 0.13 : 0.08) + flash * 0.22;
+  ctx.save();
+  ctx.fillStyle = `rgba(6,10,16,${alpha})`;
+  for (let i = 0; i < 4; i++) {
+    const x0 = 214 + i * 26 + sway * (0.4 + i * 0.22);
+    ctx.beginPath();
+    ctx.moveTo(x0, 120 + i * 8);
+    ctx.quadraticCurveTo(x0 + 30 + sway * 0.5, 330, x0 + 66 + sway, 566);
+    ctx.lineTo(x0 + 88 + sway, 566);
+    ctx.quadraticCurveTo(x0 + 52 + sway * 0.5, 330, x0 + 20, 128 + i * 8);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawClock(ctx, t = 0) {
   const cx = 288; const cy = 152;
+  // Cast shadow down-right, away from the lamp.
+  shadow(ctx, cx + 14, cy + 60, 68, 72, 0.26);
+  glowPool(ctx, cx, cy, 96, 'rgba(255,220,160,A)', 0.10);
   ctx.beginPath();
   ctx.arc(cx, cy + 5, 64, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(0,0,0,0.45)';
@@ -256,14 +644,37 @@ function drawClock(ctx) {
   ctx.arc(cx, cy, 6, 0, Math.PI * 2);
   ctx.fillStyle = BRASS;
   ctx.fill();
-  // Pendulum case below, pendulum still.
+  // Pendulum case below. The hands are frozen at 7:42 forever, but the
+  // pendulum still swings — the room's one honest heartbeat, ticking
+  // against a clue that refuses to move. Brass bob catches a glint at
+  // each end of the swing.
   box(ctx, cx - 26, cy + 58, 52, 66, '#241a12', 6);
   box(ctx, cx - 19, cy + 65, 38, 52, '#10161c', 4);
-  line(ctx, cx, cy + 66, cx + 7, cy + 102, BRASS, 3);
+  const swing = Math.sin(t / 640) * 0.34;
+  const bobX = cx + Math.sin(swing) * 38;
+  const bobY = cy + 66 + Math.cos(swing) * 40;
+  // Motion ghost at the previous position.
+  const ghost = Math.sin((t - 90) / 640) * 0.34;
   ctx.beginPath();
-  ctx.arc(cx + 7, cy + 106, 8, 0, Math.PI * 2);
-  ctx.fillStyle = BRASS;
+  ctx.arc(cx + Math.sin(ghost) * 38, cy + 66 + Math.cos(ghost) * 40, 8, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(201,163,92,0.22)';
   ctx.fill();
+  line(ctx, cx, cy + 66, bobX, bobY, BRASS, 3);
+  const bobGrad = ctx.createRadialGradient(bobX - 3, bobY - 3, 1, bobX, bobY, 9);
+  bobGrad.addColorStop(0, '#f0d49a');
+  bobGrad.addColorStop(0.55, '#c9a35c');
+  bobGrad.addColorStop(1, '#7a5c2a');
+  ctx.beginPath();
+  ctx.arc(bobX, bobY, 8, 0, Math.PI * 2);
+  ctx.fillStyle = bobGrad;
+  ctx.fill();
+  const glint = Math.abs(Math.cos(t / 640)) ** 8;
+  if (glint > 0.25) glowPool(ctx, bobX, bobY, 20, 'rgba(255,230,170,A)', glint * 0.4);
+  // Glass reflection down the case door.
+  ctx.fillStyle = 'rgba(200,222,240,0.08)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 14, cy + 117); ctx.lineTo(cx + 2, cy + 65); ctx.lineTo(cx + 10, cy + 65);
+  ctx.lineTo(cx - 6, cy + 117); ctx.closePath(); ctx.fill();
   text(ctx, '7:42', cx, cy + 140, 15, 'rgba(232,220,192,0.75)', 'center', '700');
 }
 
@@ -316,8 +727,10 @@ function drawPainting(ctx, state) {
     ctx.restore();
     return;
   }
-  box(ctx, x, y, w, h, '#3a2a16', 4);
-  box(ctx, x + 8, y + 8, w - 16, h - 16, BRASS, 3);
+  shadow(ctx, x + w / 2 + 12, y + h + 14, w * 0.58, 16, 0.42);
+  bevel(ctx, x, y, w, h, '#4a3420', 4);
+  woodGrain(ctx, x, y, w, h, 55, 0.14);
+  bevel(ctx, x + 8, y + 8, w - 16, h - 16, '#a8843f', 3, 'rgba(255,240,200,0.5)');
   ctx.save();
   rr(ctx, x + 14, y + 14, w - 28, h - 28, 2);
   ctx.clip();
@@ -349,6 +762,20 @@ function drawPainting(ctx, state) {
     ctx.stroke();
   }
   ctx.restore();
+  // Canvas weave + varnish glare so it reads as an old oil painting.
+  ctx.save();
+  rr(ctx, x + 14, y + 14, w - 28, h - 28, 2);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let gy = y + 16; gy < y + h - 14; gy += 3) line(ctx, x + 14, gy, x + w - 14, gy, 'rgba(255,255,255,0.04)', 1);
+  const glare = ctx.createLinearGradient(x, y, x + w, y + h);
+  glare.addColorStop(0, 'rgba(255,240,210,0.14)');
+  glare.addColorStop(0.4, 'rgba(255,240,210,0)');
+  glare.addColorStop(1, 'rgba(0,0,0,0.20)');
+  ctx.fillStyle = glare;
+  ctx.fillRect(x + 14, y + 14, w - 28, h - 28);
+  ctx.restore();
   // Four flat-head screws holding the frame.
   for (const [sx, sy] of [[x + 12, y + 12], [x + w - 12, y + 12], [x + 12, y + h - 12], [x + w - 12, y + h - 12]]) {
     ctx.beginPath();
@@ -361,8 +788,17 @@ function drawPainting(ctx, state) {
 
 function drawBooks(ctx) {
   const x = 648; const y = 104; const w = 156; const h = 368;
-  shadow(ctx, x + w / 2, y + h + 8, w * 0.62, 14, 0.42);
-  box(ctx, x, y, w, h, '#201812', 4);
+  shadow(ctx, x + w / 2 + 10, y + h + 10, w * 0.66, 15, 0.48);
+  shadow(ctx, x + w + 14, y + h / 2, 26, h * 0.46, 0.30);
+  bevel(ctx, x - 6, y - 10, w + 12, 16, '#3a2a1c', 4);
+  bevel(ctx, x, y, w, h, '#2a1e14', 4);
+  // Recessed dark interior so shelves have depth.
+  const inner = ctx.createLinearGradient(x, y, x + w, y);
+  inner.addColorStop(0, 'rgba(0,0,0,0.55)');
+  inner.addColorStop(0.5, 'rgba(0,0,0,0.18)');
+  inner.addColorStop(1, 'rgba(0,0,0,0.6)');
+  ctx.fillStyle = inner;
+  ctx.fillRect(x + 6, y + 6, w - 12, h - 12);
   woodGrain(ctx, x, y, w, h, 31, 0.10);
   ctx.strokeStyle = 'rgba(201,163,92,0.30)';
   ctx.lineWidth = 1.6;
@@ -378,7 +814,13 @@ function drawBooks(ctx) {
       const bh = 58 + r() * 18;
       if (r() > 0.12) {
         const top = sy + 76 - bh;
+        shadow(ctx, bx + bw / 2 + 3, sy + 77, bw * 0.7, 4, 0.35);
         box(ctx, bx, top, bw, bh, palette[Math.floor(r() * palette.length)], 2);
+        // Page block peeking at the top of taller spines.
+        if (bh > 64) {
+          ctx.fillStyle = 'rgba(232,220,192,0.75)';
+          ctx.fillRect(bx + 2, top + 1.5, bw - 4, 3);
+        }
         // Spine shading: lit left edge, shadowed right edge, gilt bands.
         ctx.fillStyle = 'rgba(255,240,210,0.20)';
         ctx.fillRect(bx + 1, top + 2, 2.4, bh - 4);
@@ -393,14 +835,20 @@ function drawBooks(ctx) {
       }
       bx += bw + 3;
     }
-    box(ctx, x + 6, sy + 76, w - 12, 8, '#31241a', 2);
+    bevel(ctx, x + 6, sy + 76, w - 12, 9, '#42301f', 2);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x + 6, sy + 85, w - 12, 5);
   }
 }
 
 function drawFuseBox(ctx, state) {
   const x = 826; const y = 148;
-  box(ctx, x, y, 78, 124, '#26313a', 6);
-  box(ctx, x + 8, y + 8, 62, 108, '#1a242e', 4);
+  shadow(ctx, x + 46, y + 130, 52, 10, 0.4);
+  bevel(ctx, x, y, 78, 124, '#2e3d47', 6, 'rgba(200,230,240,0.22)');
+  bevel(ctx, x + 8, y + 8, 62, 108, '#1a242e', 4, 'rgba(200,230,240,0.12)');
+  // Conduit pipe running up the wall.
+  line(ctx, x + 39, y, x + 39, 74, '#141d24', 9);
+  line(ctx, x + 36, y, x + 36, 74, 'rgba(200,230,240,0.25)', 2);
   text(ctx, 'FUSES', x + 34, y + 24, 12, 'rgba(232,220,192,0.8)', 'center', '700', 'Arial, sans-serif');
   for (let i = 0; i < 3; i++) {
     const fy = y + 44 + i * 26;
@@ -427,6 +875,7 @@ function drawFuseBox(ctx, state) {
 }
 
 function drawDesk(ctx, state, t) {
+  const lampOn = state.lampOn !== false;
   // Lamp first, behind the desk top. Shade is a cone opening DOWNWARD:
   // narrow neck at the top where the arm joins, wide rim at the bottom,
   // bulb peeking just below the rim.
@@ -444,9 +893,9 @@ function drawDesk(ctx, state, t) {
   ctx.lineWidth = 2;
   ctx.stroke();
   const shade = ctx.createLinearGradient(140, 330, 196, 330);
-  shade.addColorStop(0, '#6e241f');
-  shade.addColorStop(0.45, '#a83a32');
-  shade.addColorStop(1, '#5e1f1a');
+  shade.addColorStop(0, lampOn ? '#6e241f' : '#3d1a17');
+  shade.addColorStop(0.45, lampOn ? '#a83a32' : '#57231f');
+  shade.addColorStop(1, lampOn ? '#5e1f1a' : '#301310');
   ctx.beginPath();
   ctx.moveTo(154, 330); ctx.lineTo(182, 330); ctx.lineTo(198, 368); ctx.lineTo(138, 368);
   ctx.closePath();
@@ -458,37 +907,73 @@ function drawDesk(ctx, state, t) {
   // Warm underside of the rim, then the bulb below it.
   ctx.beginPath();
   ctx.ellipse(168, 368, 30, 6, 0, 0, Math.PI * 2);
-  ctx.fillStyle = '#f2c98a';
+  ctx.fillStyle = lampOn ? '#f2c98a' : '#4a3a30';
   ctx.fill();
-  const flicker = 0.9 + 0.1 * Math.sin(t / 280);
+  const flicker = lampOn ? lampFlicker(t) : 0;
   ctx.beginPath();
   ctx.arc(168, 374, 9, 0, Math.PI * 2);
-  ctx.fillStyle = `rgba(255,224,160,${flicker})`;
+  ctx.fillStyle = lampOn ? `rgba(255,224,160,${flicker})` : '#5a6a72';
   ctx.fill();
-  // Light cone spilling onto the desk.
-  const spill = ctx.createLinearGradient(0, 372, 0, 446);
-  spill.addColorStop(0, `rgba(255,205,130,${0.20 * flicker})`);
-  spill.addColorStop(1, 'rgba(255,205,130,0)');
-  ctx.fillStyle = spill;
+  if (!lampOn) {
+    // Cold glass bulb, one moonlit glint, pull-chain hanging still.
+    ctx.beginPath();
+    ctx.arc(164, 370, 3, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(200,225,245,0.65)';
+    ctx.fill();
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath();
+      ctx.arc(196, 372 + i * 6, 1.8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(201,163,92,0.8)';
+      ctx.fill();
+    }
+  }
+  // Volumetric light cone: layered, brightest at the bulb, pooling on
+  // the desk with a soft elliptical hotspot.
+  for (const [spread, alpha] of [[46, 0.16], [30, 0.20], [16, 0.24]]) {
+    const spill = ctx.createLinearGradient(0, 372, 0, 448);
+    spill.addColorStop(0, `rgba(255,214,140,${alpha * flicker})`);
+    spill.addColorStop(1, 'rgba(255,214,140,0)');
+    ctx.fillStyle = spill;
+    ctx.beginPath();
+    ctx.moveTo(168 - 26, 370); ctx.lineTo(168 + 26, 370);
+    ctx.lineTo(168 + 26 + spread, 448); ctx.lineTo(168 - 26 - spread, 448);
+    ctx.closePath();
+    ctx.fill();
+  }
+  glowPool(ctx, 168, 374, 74, 'rgba(255,230,170,A)', 0.5 * flicker);
+  ctx.save();
+  ctx.translate(176, 440);
+  ctx.scale(1, 0.22);
+  const pool = ctx.createRadialGradient(0, 0, 6, 0, 0, 120);
+  pool.addColorStop(0, `rgba(255,220,160,${0.34 * flicker})`);
+  pool.addColorStop(1, 'rgba(255,220,160,0)');
+  ctx.fillStyle = pool;
   ctx.beginPath();
-  ctx.moveTo(142, 370); ctx.lineTo(194, 370); ctx.lineTo(238, 446); ctx.lineTo(102, 446);
-  ctx.closePath();
+  ctx.arc(0, 0, 120, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
   // Desk body and top, grained and grounded with a floor shadow.
-  shadow(ctx, 262, 592, 196, 16, 0.45);
-  box(ctx, 88, 428, 348, 18, '#4a3421', 4);
+  shadow(ctx, 270, 594, 205, 17, 0.52);
+  shadow(ctx, 440, 520, 30, 74, 0.28);
+  bevel(ctx, 88, 428, 348, 18, '#5a3f27', 4, 'rgba(255,226,170,0.45)');
   woodGrain(ctx, 88, 428, 348, 18, 7, 0.22);
-  ctx.fillStyle = 'rgba(255,220,170,0.28)';
-  ctx.fillRect(90, 429, 344, 2.4);
-  box(ctx, 98, 446, 328, 140, '#33241a', 4);
+  // Varnish sheen where the lamp hits the desktop.
+  const sheen = ctx.createLinearGradient(88, 0, 436, 0);
+  sheen.addColorStop(0, lampOn ? 'rgba(255,220,160,0.30)' : 'rgba(150,190,225,0.10)');
+  sheen.addColorStop(0.45, 'rgba(255,220,160,0.05)');
+  sheen.addColorStop(1, 'rgba(0,0,0,0.18)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(90, 429, 344, 16);
+  bevel(ctx, 98, 446, 328, 140, '#3d2b1d', 4);
   woodGrain(ctx, 98, 446, 328, 140, 13, 0.13);
   ctx.fillStyle = 'rgba(0,0,0,0.28)';
   ctx.fillRect(98, 574, 328, 12);
   // Papers, gears, an oil can on top.
+  shadow(ctx, 306, 432, 62, 7, 0.35);
   ctx.save();
   ctx.translate(300, 420);
   ctx.rotate(-0.08);
-  box(ctx, -52, -8, 104, 16, PAPER, 2);
+  bevel(ctx, -52, -8, 104, 16, '#efe4c8', 2, 'rgba(255,255,255,0.6)');
   ctx.strokeStyle = 'rgba(58,44,28,0.6)';
   for (let i = 0; i < 3; i++) line(ctx, -42, -3 + i * 5, 38, -3 + i * 5, 'rgba(58,44,28,0.55)', 1.6);
   ctx.restore();
@@ -510,9 +995,12 @@ function drawDesk(ctx, state, t) {
     box(ctx, 258, 544, 172, 34, '#2b1e14', 3);
     text(ctx, 'open', 344, 514, 15, 'rgba(127,216,164,0.9)', 'center', '700', 'Arial, sans-serif');
   } else {
-    box(ctx, 262, 478, 164, 72, '#3d2b1d', 4);
-    ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+    bevel(ctx, 262, 478, 164, 72, '#4a3421', 4);
+    woodGrain(ctx, 262, 478, 164, 72, 21, 0.16);
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
     ctx.strokeRect(272, 488, 144, 52);
+    ctx.strokeStyle = 'rgba(255,226,170,0.20)';
+    ctx.strokeRect(274, 490, 140, 48);
     box(ctx, 322, 502, 44, 8, BRASS, 4);
     // Padlock.
     ctx.beginPath();
@@ -530,13 +1018,21 @@ function drawDesk(ctx, state, t) {
   box(ctx, 116, 478, 122, 108, '#1d140e', 4);
 }
 
-function drawRug(ctx, state) {
+function drawRug(ctx, state, t, lampOn) {
   ctx.save();
   ctx.translate(602, 592);
   ctx.scale(1, 0.24);
   ctx.beginPath();
+  ctx.arc(0, 0, 172, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fill();
+  ctx.beginPath();
   ctx.arc(0, 0, 168, 0, Math.PI * 2);
-  ctx.fillStyle = '#5e2622';
+  const rugGrad = ctx.createRadialGradient(-60, -40, 30, 0, 0, 175);
+  rugGrad.addColorStop(0, '#7a3530');
+  rugGrad.addColorStop(0.6, '#5e2622');
+  rugGrad.addColorStop(1, '#3d1714');
+  ctx.fillStyle = rugGrad;
   ctx.fill();
   ctx.beginPath();
   ctx.arc(0, 0, 146, 0, Math.PI * 2);
@@ -567,6 +1063,36 @@ function drawRug(ctx, state) {
   ctx.lineWidth = 6;
   ctx.stroke();
   ctx.restore();
+  if (!state.rugSearched) {
+    // A whisper of a clue: the brass key's bow peeks a few pixels from
+    // under the rug's left edge and catches the light every few seconds.
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(458, 590, 7, Math.PI * 0.55, Math.PI * 1.5);
+    ctx.strokeStyle = 'rgba(217,178,106,0.9)';
+    ctx.lineWidth = 3.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(458, 590, 7, Math.PI * 0.8, Math.PI * 1.25);
+    ctx.strokeStyle = 'rgba(255,240,200,0.85)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    shadow(ctx, 462, 598, 20, 4, 0.35);
+    const cycle = (t % 3600) / 3600;
+    const spark = Math.max(0, Math.sin(cycle * Math.PI * 2 - Math.PI / 2)) ** 6;
+    if (spark > 0.03) {
+      const sx = 452; const sy = 583;
+      const r = 4 + spark * 9;
+      glowPool(ctx, sx, sy, 26, 'rgba(255,230,170,A)', spark * (lampOn ? 0.5 : 0.34));
+      ctx.strokeStyle = `rgba(255,244,210,${spark * 0.95})`;
+      ctx.lineWidth = 1.8;
+      line(ctx, sx - r, sy, sx + r, sy, ctx.strokeStyle, 1.8);
+      line(ctx, sx, sy - r, sx, sy + r, ctx.strokeStyle, 1.8);
+      line(ctx, sx - r * 0.55, sy - r * 0.55, sx + r * 0.55, sy + r * 0.55, `rgba(255,244,210,${spark * 0.5})`, 1.2);
+      line(ctx, sx + r * 0.55, sy - r * 0.55, sx - r * 0.55, sy + r * 0.55, `rgba(255,244,210,${spark * 0.5})`, 1.2);
+    }
+    ctx.restore();
+  }
   if (state.rugSearched) {
     // Corner flipped back where the key was.
     ctx.beginPath();
@@ -577,8 +1103,8 @@ function drawRug(ctx, state) {
 }
 
 function drawPlant(ctx) {
-  shadow(ctx, 861, 606, 52, 10, 0.4);
-  box(ctx, 830, 548, 62, 54, '#6e3a2a', 4);
+  shadow(ctx, 866, 608, 56, 11, 0.48);
+  bevel(ctx, 830, 548, 62, 54, '#7d4634', 4, 'rgba(255,210,180,0.3)');
   ctx.fillStyle = 'rgba(255,200,160,0.16)';
   ctx.fillRect(834, 552, 8, 46);
   ctx.fillStyle = 'rgba(0,0,0,0.25)';
@@ -605,8 +1131,8 @@ function drawPlant(ctx) {
 
 function drawSafe(ctx, state) {
   const x = 902; const y = 438;
-  shadow(ctx, x + 79, y + 168, 92, 13, 0.45);
-  box(ctx, x, y, 158, 164, '#232d36', 10);
+  shadow(ctx, x + 86, y + 170, 98, 14, 0.55);
+  bevel(ctx, x, y, 158, 164, '#2b3844', 10, 'rgba(200,230,240,0.30)');
   const steel = ctx.createLinearGradient(x, y, x + 158, y + 164);
   steel.addColorStop(0, '#3a4a57');
   steel.addColorStop(0.5, '#2c3944');
@@ -616,6 +1142,20 @@ function drawSafe(ctx, state) {
   ctx.fill();
   ctx.fillStyle = 'rgba(220,235,245,0.16)';
   ctx.fillRect(x + 14, y + 12, 130, 3);
+  // Brushed-steel streaks and a diagonal reflection.
+  const brush = rand(31);
+  for (let i = 0; i < 26; i++) {
+    const by = y + 14 + brush() * 136;
+    line(ctx, x + 14, by, x + 144, by, `rgba(220,235,245,${0.03 + brush() * 0.05})`, 1);
+  }
+  ctx.save();
+  rr(ctx, x + 10, y + 10, 138, 144, 8);
+  ctx.clip();
+  ctx.fillStyle = 'rgba(220,235,245,0.07)';
+  ctx.beginPath();
+  ctx.moveTo(x + 30, y + 154); ctx.lineTo(x + 96, y + 10); ctx.lineTo(x + 126, y + 10);
+  ctx.lineTo(x + 64, y + 154); ctx.closePath(); ctx.fill();
+  ctx.restore();
   // Corner rivets.
   for (const [rx, ry] of [[x + 18, y + 18], [x + 140, y + 18], [x + 18, y + 146], [x + 140, y + 146]]) {
     ctx.beginPath();
@@ -678,7 +1218,9 @@ function drawSafe(ctx, state) {
 
 function drawKeypad(ctx, state, t) {
   const x = 986; const y = 248;
-  box(ctx, x, y, 72, 118, '#1c262e', 8);
+  shadow(ctx, x + 42, y + 124, 46, 9, 0.45);
+  if (state.fuseIn) glowPool(ctx, x + 36, y + 40, 86, 'rgba(127,216,180,A)', 0.20);
+  bevel(ctx, x, y, 72, 118, '#26333e', 8, 'rgba(200,230,240,0.28)');
   const lit = state.fuseIn;
   box(ctx, x + 9, y + 9, 54, 26, lit ? (state.keypadDone ? '#1e4630' : '#274b5e') : '#0a0f14', 4);
   text(ctx, lit ? (state.keypadDone ? 'OPEN' : '----') : '····', x + 36, y + 23, 15,
@@ -687,7 +1229,7 @@ function drawKeypad(ctx, state, t) {
     for (let cI = 0; cI < 3; cI++) {
       const bx = x + 11 + cI * 18;
       const by = y + 44 + rI * 20;
-      box(ctx, bx, by, 15, 16, lit ? '#33424e' : '#232d36', 3);
+      bevel(ctx, bx, by, 15, 16, lit ? '#3d505f' : '#232d36', 3, 'rgba(220,240,250,0.35)');
       text(ctx, String(rI * 3 + cI + 1), bx + 7.5, by + 8.5, 10,
         lit ? PAPER : '#4a565f', 'center', '700', 'Arial, sans-serif');
     }
@@ -704,7 +1246,15 @@ function drawKeypad(ctx, state, t) {
 
 function drawDoor(ctx, state, t) {
   const x = 1082; const y = 96; const w = 168; const h = 514;
-  box(ctx, x - 10, y - 10, w + 20, h + 14, '#171208', 6);
+  shadow(ctx, x + w / 2, y + h + 12, w * 0.62, 13, 0.5);
+  bevel(ctx, x - 12, y - 12, w + 24, h + 18, '#241a10', 6);
+  woodGrain(ctx, x - 12, y - 12, w + 24, 14, 77, 0.2);
+  // Light leaking under the door — someone, or something, beyond.
+  const leak = ctx.createLinearGradient(0, y + h - 6, 0, y + h + 16);
+  leak.addColorStop(0, 'rgba(255,220,160,0.5)');
+  leak.addColorStop(1, 'rgba(255,220,160,0)');
+  ctx.fillStyle = leak;
+  ctx.fillRect(x + 4, y + h - 4, w - 8, 20);
   if (state.escaped) {
     // Open doorway: rain-lit street beyond.
     grad(ctx, x, y, w, h, [[0, '#274b66'], [0.6, '#3d6a8a'], [1, '#16283a']]);
@@ -857,8 +1407,13 @@ export function drawItemIcon(ctx, item, cx, cy, s = 1) {
 }
 
 function drawChrome(ctx, state, ui) {
-  // Top bar: title, lock pips, timer, buttons.
-  grad(ctx, 0, 0, W, 54, [[0, '#131a21'], [1, '#0d1319']]);
+  // Top bar: title, lock pips, timer, buttons. Brass rule underneath.
+  grad(ctx, 0, 0, W, 54, [[0, '#1a242e'], [0.6, '#111922'], [1, '#0a1016']]);
+  ctx.fillStyle = 'rgba(201,163,92,0.55)';
+  ctx.fillRect(0, 52, W, 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 54, W, 3);
+  text(ctx, "ROOM 9 — THE CLOCKMAKER'S STUDY", 23, 29, 21, 'rgba(0,0,0,0.7)', 'left', '700');
   text(ctx, "ROOM 9 — THE CLOCKMAKER'S STUDY", 22, 28, 21, PAPER, 'left', '700');
   const beaten = locksBeaten(state);
   for (let i = 0; i < 3; i++) {
@@ -875,38 +1430,64 @@ function drawChrome(ctx, state, ui) {
   text(ctx, `${beaten} / 3 locks`, 636, 28, 15, 'rgba(232,220,192,0.8)', 'left', '600', 'Arial, sans-serif');
   const secs = Math.floor(((state.finishedAt || ui.now) - state.startedAt) / 1000);
   const clock = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
-  text(ctx, clock, 830, 28, 19, PAPER, 'center', '700', 'Arial, sans-serif');
+  text(ctx, clock, 798, 28, 19, PAPER, 'center', '700', 'Arial, sans-serif');
   for (const b of ui.buttons) {
     const hot = ui.hoverButton === b.id;
-    box(ctx, b.x, b.y, b.w, b.h, hot ? '#33424e' : '#1e2931', 8);
+    if (hot) glowPool(ctx, b.x + b.w / 2, b.y + b.h / 2, b.w * 0.72, 'rgba(255,217,138,A)', 0.22);
+    bevel(ctx, b.x, b.y, b.w, b.h, hot ? '#3d505f' : '#22303b', 8, 'rgba(220,240,250,0.30)');
     ctx.strokeStyle = hot ? BRASS : 'rgba(201,163,92,0.45)';
     ctx.lineWidth = 1.6;
     rr(ctx, b.x, b.y, b.w, b.h, 8);
     ctx.stroke();
-    text(ctx, b.label, b.x + b.w / 2, b.y + b.h / 2 + 1, 15, PAPER, 'center', '700', 'Arial, sans-serif');
+    const label = b.id === 'lamp' ? (state.lampOn === false ? 'LAMP OFF' : 'LAMP (L)') : b.label;
+    text(ctx, label, b.x + b.w / 2, b.y + b.h / 2 + 1, label.length > 8 ? 13 : 15,
+      b.id === 'lamp' && state.lampOn === false ? '#9fc4e0' : PAPER, 'center', '700', 'Arial, sans-serif');
   }
-  // Message strip above the inventory.
-  grad(ctx, 0, 606, W, 42, [[0, 'rgba(11,14,20,0.88)'], [1, 'rgba(11,14,20,0.96)']]);
-  text(ctx, state.message, W / 2, 627, 18.5, '#f0e6cc', 'center', '600', 'italic Georgia, serif');
-  // Inventory bar.
-  grad(ctx, 0, 648, W, 72, [[0, '#141c23'], [1, '#0c1117']]);
-  line(ctx, 0, 648, W, 648, 'rgba(201,163,92,0.5)', 2);
+  // Message strip: a brass-edged plaque floating over the floorboards.
+  grad(ctx, 0, 606, W, 42, [[0, 'rgba(8,11,16,0.55)'], [1, 'rgba(8,11,16,0.88)']]);
+  ctx.font = '600 18.5px italic Georgia, serif';
+  const mw = Math.min(ctx.measureText(state.message).width + 64, W - 80);
+  shadow(ctx, W / 2, 642, mw / 2, 8, 0.5);
+  bevel(ctx, W / 2 - mw / 2, 608, mw, 38, 'rgba(13,19,26,0.94)', 9, 'rgba(255,226,170,0.35)');
+  ctx.strokeStyle = 'rgba(201,163,92,0.65)';
+  ctx.lineWidth = 1.6;
+  rr(ctx, W / 2 - mw / 2, 608, mw, 38, 9);
+  ctx.stroke();
+  text(ctx, state.message, W / 2, 628, 18.5, 'rgba(0,0,0,0.8)', 'center', '600', 'italic Georgia, serif');
+  text(ctx, state.message, W / 2, 627, 18.5, '#f4ead0', 'center', '600', 'italic Georgia, serif');
+  // Inventory bar: dark wood-and-steel tray with a brass rule.
+  grad(ctx, 0, 648, W, 72, [[0, '#1b2630'], [0.5, '#121b23'], [1, '#0a0f15']]);
+  woodGrain(ctx, 0, 648, W, 72, 99, 0.10);
+  line(ctx, 0, 648, W, 648, 'rgba(201,163,92,0.65)', 2.2);
+  line(ctx, 0, 651, W, 651, 'rgba(0,0,0,0.55)', 1.6);
   text(ctx, 'INVENTORY', 22, 680, 14, 'rgba(232,220,192,0.65)', 'left', '700', 'Arial, sans-serif');
   text(ctx, 'click item, then click target', 22, 702, 12,
     'rgba(232,220,192,0.42)', 'left', '400', 'Arial, sans-serif');
-  text(ctx, 'keys 1–5 select · H hint', 196, 702, 12,
+  text(ctx, 'click again / Esc = put away', 196, 702, 12,
     'rgba(232,220,192,0.42)', 'left', '400', 'Arial, sans-serif');
   ui.slots = [];
   for (let i = 0; i < 5; i++) {
     const sx = 368 + i * 124;
     const item = state.inventory[i];
     const selected = item && state.selected === item;
-    box(ctx, sx, 654, 112, 60, selected ? '#3a3220' : '#1a242e', 9);
-    ctx.strokeStyle = selected ? '#ffd98a' : 'rgba(201,163,92,0.4)';
+    if (selected) glowPool(ctx, sx + 56, 684, 86, 'rgba(255,217,138,A)', 0.34);
+    // Inset slot: dark well, lit bottom edge, brass rim.
+    const slotGrad = ctx.createLinearGradient(0, 654, 0, 714);
+    slotGrad.addColorStop(0, selected ? '#4a3d22' : '#0d141b');
+    slotGrad.addColorStop(1, selected ? '#5e4c28' : '#1e2a34');
+    rr(ctx, sx, 654, 112, 60, 9);
+    ctx.fillStyle = slotGrad;
+    ctx.fill();
+    ctx.strokeStyle = selected ? '#ffd98a' : 'rgba(201,163,92,0.45)';
     ctx.lineWidth = selected ? 3 : 1.6;
     rr(ctx, sx, 654, 112, 60, 9);
     ctx.stroke();
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.lineWidth = 2;
+    rr(ctx, sx + 3, 657, 106, 54, 7);
+    ctx.stroke();
     if (item) {
+      shadow(ctx, sx + 58, 692, 34, 6, 0.4);
       drawItemIcon(ctx, item, sx + 56, 674, 0.78);
       text(ctx, ITEMS[item].name, sx + 56, 703, 12.5, PAPER, 'center', '700', 'Arial, sans-serif');
       text(ctx, String(i + 1), sx + 12, 666, 11, 'rgba(232,220,192,0.55)', 'center', '700', 'Arial, sans-serif');
@@ -916,18 +1497,50 @@ function drawChrome(ctx, state, ui) {
     }
   }
   if (state.selected) {
-    text(ctx, `using: ${ITEMS[state.selected].name}`, 1004, 684, 15, '#ffd98a', 'left', '700', 'Arial, sans-serif');
+    glowPool(ctx, 1131, 684, 170, 'rgba(255,217,138,A)', 0.20);
+    bevel(ctx, 1000, 654, 262, 60, '#4a3d22', 9, 'rgba(255,240,200,0.45)');
+    ctx.strokeStyle = '#ffd98a';
+    ctx.lineWidth = 2;
+    rr(ctx, 1000, 654, 262, 60, 9);
+    ctx.stroke();
+    text(ctx, `SELECTED: ${ITEMS[state.selected].name}`, 1014, 676, 15, '#ffd98a', 'left', '700', 'Arial, sans-serif');
+    text(ctx, 'click item again or press Esc to put away', 1014, 698, 12,
+      'rgba(255,217,138,0.75)', 'left', '400', 'Arial, sans-serif');
+  } else {
+    text(ctx, 'no item selected', 1004, 684, 14,
+      'rgba(232,220,192,0.4)', 'left', '400', 'italic Georgia, serif');
   }
 }
 
 function panel(ctx, x, y, w, h, title) {
-  ctx.fillStyle = 'rgba(5,8,12,0.62)';
+  ctx.fillStyle = 'rgba(4,7,11,0.68)';
   ctx.fillRect(0, 54, W, 594);
-  box(ctx, x, y, w, h, '#18222b', 14);
+  shadow(ctx, x + w / 2, y + h + 16, w * 0.55, 18, 0.6);
+  const body = ctx.createLinearGradient(x, y, x, y + h);
+  body.addColorStop(0, '#24333f');
+  body.addColorStop(0.5, '#18242e');
+  body.addColorStop(1, '#101922');
+  rr(ctx, x, y, w, h, 14);
+  ctx.fillStyle = body;
+  ctx.fill();
   ctx.strokeStyle = BRASS;
   ctx.lineWidth = 2.4;
   rr(ctx, x, y, w, h, 14);
   ctx.stroke();
+  ctx.strokeStyle = 'rgba(201,163,92,0.28)';
+  ctx.lineWidth = 1.2;
+  rr(ctx, x + 6, y + 6, w - 12, h - 12, 10);
+  ctx.stroke();
+  // Title rule with a center diamond.
+  line(ctx, x + 40, y + 54, x + w / 2 - 14, y + 54, 'rgba(201,163,92,0.5)', 1.6);
+  line(ctx, x + w / 2 + 14, y + 54, x + w - 40, y + 54, 'rgba(201,163,92,0.5)', 1.6);
+  ctx.save();
+  ctx.translate(x + w / 2, y + 54);
+  ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = BRASS;
+  ctx.fillRect(-4.5, -4.5, 9, 9);
+  ctx.restore();
+  text(ctx, title, x + w / 2, y + 35, 23, 'rgba(0,0,0,0.7)', 'center', '700');
   text(ctx, title, x + w / 2, y + 34, 23, PAPER, 'center', '700');
 }
 
@@ -1023,7 +1636,7 @@ function drawPaintingOverlay(ctx) {
 }
 
 function drawHelpOverlay(ctx) {
-  const x = 350; const y = 130; const w = 580; const h = 430;
+  const x = 350; const y = 96; const w = 580; const h = 500;
   panel(ctx, x, y, w, h, 'HOW TO ESCAPE');
   const lines = [
     'One room, three locks: the desk drawer, the safe,',
@@ -1031,15 +1644,19 @@ function drawHelpOverlay(ctx) {
     '',
     'Click anything to examine it. Items you find go to',
     'the inventory — click an item to select it, then click',
-    'where to use it. Keys 1–5 select items too.',
+    'where to use it. Click it again or press Esc to put',
+    'it away. Keys 1–5 select items too.',
     '',
     'Every clue is in plain sight: a stopped clock, a torn',
     'note, numbers scratched behind a painting.',
     '',
+    'Click the desk lamp (or press L) to kill the light —',
+    'the storm outside shows things the lamp hides.',
+    '',
     'H asks for a hint, but only once the room has stalled.',
     'R restarts. M mutes the rain.',
   ];
-  lines.forEach((s, i) => text(ctx, s, x + w / 2, y + 86 + i * 27, 17.5,
+  lines.forEach((s, i) => text(ctx, s, x + w / 2, y + 80 + i * 24, 17.5,
     'rgba(240,230,204,0.92)', 'center', '400', 'Georgia, serif'));
   text(ctx, 'click anywhere to close', x + w / 2, y + h - 26, 13,
     'rgba(232,220,192,0.6)', 'center', '400', 'Arial, sans-serif');
@@ -1059,30 +1676,134 @@ function drawWinOverlay(ctx, state) {
 
 export function drawRoom(ctx, state, ui) {
   const t = ui.now;
+  const lampOn = state.lampOn !== false;
+  const flash = lightningAt(t - state.startedAt).level;
   ctx.save();
   if (state.shake > 0) ctx.translate(Math.sin(t / 18) * 5 * state.shake, 0);
-  drawWalls(ctx, t);
-  drawWindow(ctx, t);
-  drawClock(ctx);
+  drawWalls(ctx, t, lampOn, flash);
+  drawCurtainShadow(ctx, t, flash, lampOn);
+  drawWindow(ctx, t, flash);
+  drawClock(ctx, t);
   drawPainting(ctx, state);
   drawBooks(ctx);
   drawFuseBox(ctx, state);
-  drawRug(ctx, state);
+  drawRug(ctx, state, t, lampOn);
   drawDesk(ctx, state, t);
   drawPlant(ctx);
   drawSafe(ctx, state);
   drawKeypad(ctx, state, t);
   drawDoor(ctx, state, t);
+  // Brass glints travelling the room: tieback, safe dial hub, door knob
+  // each catch the light in turn on a slow rotation.
+  const glintPoints = [[206, 250], [981, 514], [1108, 388], [344, 538]];
+  glintPoints.forEach(([gx, gy], i) => {
+    const cycle = ((t + i * 2600) % 10400) / 10400;
+    const spark = Math.max(0, Math.sin(cycle * Math.PI * 2 - Math.PI / 2)) ** 10;
+    if (spark > 0.04 && (lampOn || flash > 0.1)) {
+      const r = 3 + spark * 8;
+      glowPool(ctx, gx, gy, 22, 'rgba(255,230,170,A)', spark * 0.38);
+      line(ctx, gx - r, gy, gx + r, gy, `rgba(255,244,210,${spark * 0.9})`, 1.6);
+      line(ctx, gx, gy - r, gx, gy + r, `rgba(255,244,210,${spark * 0.9})`, 1.6);
+    }
+  });
+  // Dust in the lamp cone (only while it burns), then corner occlusion.
+  if (lampOn) dustMotes(ctx, t);
+  ambientOcclusion(ctx);
+  if (!lampOn) {
+    // Lamp dead: blue darkness, thinner near the window, deep at the door.
+    const dark = ctx.createLinearGradient(0, 0, W, 0);
+    dark.addColorStop(0, 'rgba(6,12,22,0.34)');
+    dark.addColorStop(0.4, 'rgba(4,8,16,0.55)');
+    dark.addColorStop(1, 'rgba(2,5,10,0.68)');
+    ctx.fillStyle = dark;
+    ctx.fillRect(0, 54, W, 594);
+    // Moon shaft and the keypad's own glow survive the dark.
+    const shaft = ctx.createLinearGradient(60, 120, 430, 560);
+    shaft.addColorStop(0, `rgba(165,200,235,${0.13 + flash * 0.18})`);
+    shaft.addColorStop(1, 'rgba(165,200,235,0)');
+    ctx.fillStyle = shaft;
+    ctx.beginPath();
+    ctx.moveTo(52, 110); ctx.lineTo(190, 110); ctx.lineTo(470, 580); ctx.lineTo(190, 580);
+    ctx.closePath();
+    ctx.fill();
+    glowPool(ctx, 120, 212, 300, 'rgba(150,190,230,A)', 0.20 + flash * 0.4);
+    if (state.fuseIn) glowPool(ctx, 1022, 288, 96, 'rgba(127,216,180,A)', 0.30);
+    if (!state.rugSearched) {
+      // The key's glint still breathes in the dark.
+      const spark = Math.max(0, Math.sin((t % 3600) / 3600 * Math.PI * 2 - Math.PI / 2)) ** 6;
+      if (spark > 0.03) glowPool(ctx, 452, 583, 30, 'rgba(255,230,170,A)', spark * 0.4);
+    }
+  }
+  if (flash > 0.02) {
+    // Lightning wash: cold light raking in from the window side.
+    const wash = ctx.createLinearGradient(0, 54, W, 648);
+    wash.addColorStop(0, `rgba(198,224,250,${flash * (lampOn ? 0.24 : 0.34)})`);
+    wash.addColorStop(0.55, `rgba(170,205,240,${flash * (lampOn ? 0.10 : 0.16)})`);
+    wash.addColorStop(1, 'rgba(150,190,230,0)');
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, 54, W, 594);
+    // Window-frame shadows thrown across the floorboards.
+    ctx.fillStyle = `rgba(10,18,30,${flash * 0.12})`;
+    ctx.beginPath();
+    ctx.moveTo(120, 348); ctx.lineTo(134, 348); ctx.lineTo(360, 648); ctx.lineTo(310, 648);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(44, 212); ctx.lineTo(196, 212); ctx.lineTo(520, 648); ctx.lineTo(430, 648);
+    ctx.closePath(); ctx.fill();
+    if (flash > 0.06) {
+      // The figure outside, sharp against the flash, behind the mullions.
+      ctx.save();
+      rr(ctx, 74, 98, 94, 228, 4);
+      ctx.clip();
+      ctx.fillStyle = `rgba(196,222,248,${flash * 0.35})`;
+      ctx.fillRect(74, 98, 94, 228);
+      const a = Math.min(0.94, flash * 1.3);
+      for (const [ox, alpha] of [[-4, a * 0.3], [0, a]]) {
+        ctx.fillStyle = `rgba(3,7,13,${alpha})`;
+        // Head with a wet hat brim, neck, broad coat shoulders tapering
+        // to the sill — a person, not a chess pawn.
+        ctx.beginPath();
+        ctx.ellipse(124 + ox, 184, 17, 20, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(124 + ox, 168, 19, 4, -0.06, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(124 + ox - 38, 326);
+        ctx.quadraticCurveTo(124 + ox - 36, 262, 124 + ox - 33, 236);
+        ctx.quadraticCurveTo(124 + ox - 30, 216, 124 + ox - 13, 208);
+        ctx.lineTo(124 + ox - 7, 198);
+        ctx.lineTo(124 + ox + 7, 198);
+        ctx.lineTo(124 + ox + 13, 208);
+        ctx.quadraticCurveTo(124 + ox + 30, 216, 124 + ox + 33, 236);
+        ctx.quadraticCurveTo(124 + ox + 36, 262, 124 + ox + 38, 326);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+      line(ctx, 120, 98, 120, 326, '#05080d', 6);
+      line(ctx, 44, 212, 196, 212, '#05080d', 6);
+    }
+  }
+  // Color grade: teal shadows, warm highlights, gentle top falloff.
+  const grade = ctx.createLinearGradient(0, 54, W, 648);
+  grade.addColorStop(0, 'rgba(255,190,110,0.07)');
+  grade.addColorStop(0.5, 'rgba(40,90,100,0.05)');
+  grade.addColorStop(1, 'rgba(20,50,80,0.10)');
+  ctx.fillStyle = grade;
+  ctx.fillRect(0, 54, W, 594);
   // Vignette for unease.
-  const vig = ctx.createRadialGradient(W / 2, 360, 320, W / 2, 360, 820);
+  const vig = ctx.createRadialGradient(W / 2, 350, 300, W / 2, 350, 840);
   vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, 'rgba(0,0,0,0.42)');
+  vig.addColorStop(0.72, 'rgba(0,0,0,0.18)');
+  vig.addColorStop(1, 'rgba(0,0,0,0.52)');
   ctx.fillStyle = vig;
   ctx.fillRect(0, 54, W, 594);
   // Hover outline + label on the hotspot under the mouse.
   if (ui.hover && !state.overlay) {
     const h = ui.hover;
-    ctx.strokeStyle = 'rgba(255,217,138,0.85)';
+    glowPool(ctx, h.x + h.w / 2, h.y + h.h / 2, Math.max(h.w, h.h) * 0.72, 'rgba(255,217,138,A)', 0.16);
+    ctx.strokeStyle = 'rgba(255,217,138,0.9)';
     ctx.lineWidth = 2.4;
     rr(ctx, h.x - 3, h.y - 3, h.w + 6, h.h + 6, 10);
     ctx.stroke();
